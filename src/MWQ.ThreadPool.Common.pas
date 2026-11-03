@@ -169,7 +169,6 @@ type
     FMinWorkers: Integer;
     FMaxWorkers: Integer;
     FBurstLimit: Integer;
-    FBurstIdleTimeoutMs: Cardinal;
     FIdleTimeoutMs: Cardinal;
 
     FWorkersBurst: Integer;
@@ -177,7 +176,7 @@ type
     FWorkersBusy: Integer;
     FWorkersIdle: Integer;
 
-    FBaseCount, FDynamicCount, FBurstCount, FQuotaCount: Integer;
+    FBaseCount, FDynamicCount, FQuotaCount: Integer;
     FWorkerCS: TCriticalSection;
     FDropTaskOnThrottle: Boolean;
     FMaxRetry: Integer;
@@ -190,7 +189,6 @@ type
     FLastCpuSampleTick: UInt64;
     FOnTaskExcept: TOnTaskExcept;
 
-    function DequeueTask: IThreadTask;
     function GetKind(const Task: IThreadTask): Integer;
 
     function EnterKey(Key: UIntPtr): TKeyLock;
@@ -454,7 +452,9 @@ var
   Task: IThreadTask;
   LRetry: Integer;
   StartTick, Latency: UInt64;
+{$IFDEF DEBUG}
   Tid: Cardinal;
+{$ENDIF}
   LResult: TTaskResult;
   Kind: Integer;
   LQuotaEntered: Boolean;
@@ -462,12 +462,11 @@ var
   LKey: UIntPtr;
   LKeyLock: TKeyLock;
 begin
+{$IFDEF DEBUG}
   Tid := TThread.CurrentThread.ThreadID;;
+{$ENDIF}
   SetState(wsBusy);
 
-{$IFDEF DEBUG}
-  Log(Format('Worker start [TID=%d Kind=%s]', [Tid, WorkerKindToStr(Self.FKind)]), etDebug);
-{$ENDIF}
 
   while not Terminated do begin
     // Fast exit on pool stop
@@ -482,9 +481,6 @@ begin
     if Self.FKind = wkBurst then begin
       Task := FOwner.DequeueRunnableTaskMinPriority(5);
       if Task = nil then begin
-{$IFDEF DEBUG}
-        Log(Format('Worker exit burst [TID=%d]', [Tid]), etDebug);
-{$ENDIF}
         Break; // burst worker intentionally exits
       end;
     end
@@ -504,15 +500,6 @@ begin
 
       if Task <> nil then begin
         LQuotaEntered := LReservedKind >= 0;
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-        Log(
-            Format(
-                'Worker took quota task [TID=%d Worker=%s Kind=%d Key=%x]',
-                [Tid, WorkerKindToStr(Self.FKind), Task.Kind, Task.Key]
-            ),
-            etDebug
-        );
-{$ENDIF}
 
         if Self.FKind = wkBase then begin
           Self.FKind := wkQuota;
@@ -522,13 +509,6 @@ begin
         end;
       end
       else begin
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-        if (Self.FKind = wkQuota) and (Task = nil) then begin
-          var LM := FOwner.GetMetricsSummary;
-
-          Log(Format('[QUOTA EMPTY] TID=%d TaskKind=%d RunnableDepth=%d', [Tid, FTaskKind, LM.QueueDepth]), etDebug);
-        end;
-{$ENDIF}
 
         if (Self.FKind = wkQuota) then begin
           Task := FOwner.TryTakeQuotaTaskAny(LReservedKind);
@@ -550,11 +530,6 @@ begin
 
     { STEP 3: Wait }
     if Task = nil then begin
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-      Log(Format('Worker idle wait [TID=%d]', [Tid]), etDebug);
-
-      Log(Format('[SLEEP] TID=%d', [TThread.Current.ThreadID]), etDebug);
-{$ENDIF}
 
       //      FLastActiveTick := GetTickCount64;
       SetState(wsIdle);
@@ -564,9 +539,6 @@ begin
           FOwner.FQueueEvent.WaitFor(250);
       end;
 
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-      Log(Format('[WAKE] TID=%d', [TThread.Current.ThreadID]), etDebug);
-{$ENDIF}
 
       // Idle timeout exit logic (burst / dynamic workers)
       if FOwner.FStopping or Terminated then
@@ -577,12 +549,8 @@ begin
 
     { STEP 4: Cancelled }
     if Task.IsCancelled then begin
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-      Log(Format('Task cancelled skip [TID=%d Kind=%d Key=%x]', [Tid, Task.Kind, Task.Key]), etDebug);
-{$ENDIF}
       if LQuotaEntered then begin
         FOwner.LeaveKind(Task.Kind);
-        LQuotaEntered := False;
       end;
       FOwner.DoTaskFinished(Task, TTaskResult.trCanceled, 0, 0);
       Continue;
@@ -592,14 +560,10 @@ begin
 
     { STEP 5: Deadline }
     if (Task.DeadlineTick > 0) and (GetTickCount64 > Task.DeadlineTick) then begin
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-      Log(Format('Task expired [TID=%d Kind=%d Key=%x]', [Tid, Kind, Task.Key]), etDebug);
-{$ENDIF}
 
       Task.Cancel;
       if LQuotaEntered then begin
         FOwner.LeaveKind(Kind);
-        LQuotaEntered := False;
       end;
       FOwner.IncMetric(Kind, FOwner.FMetrics[Kind].Expired);
       FOwner.DoTaskFinished(Task, TTaskResult.trCanceled, 0, 0);
@@ -622,9 +586,6 @@ begin
     { STEP 6: Quota }
     if (Self.FKind = wkQuota) or FOwner.HasKindQuota(Kind) then begin
       if (not LQuotaEntered) and (not FOwner.TryEnterKind(Kind)) then begin
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-        Log(Format('Quota denied → requeue [TID=%d Kind=%d Key=%x]', [Tid, Kind, Task.Key]), etInfo);
-{$ENDIF}
 
         FOwner.IncMetric(Kind, FOwner.FMetrics[Kind].QuotaDenied);
         FOwner.EnqueueQuotaTask(Task);
@@ -652,12 +613,6 @@ begin
     end;
 
     { STEP 7: Execute }
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-    Log(
-        Format('Execute task [TID=%d Worker=%s Kind=%d Key=%x]', [Tid, WorkerKindToStr(Self.FKind), Kind, Task.Key]),
-        etDebug
-    );
-{$ENDIF}
 
     LKey := Task.Key;
     LKeyLock := FOwner.EnterKey(LKey);
@@ -715,7 +670,6 @@ begin
 
       if LQuotaEntered then begin
         FOwner.LeaveKind(Kind);
-        LQuotaEntered := False;
       end;
 
       if Self.FKind = wkQuota then begin
@@ -738,9 +692,6 @@ begin
 
   SetState(wsStopping);
 
-{$IFDEF DEBUG}
-  Log(Format('Worker exit [TID=%d]', [Tid]), etDebug);
-{$ENDIF}
 
   if Self.FKind = wkBurst then
     FOwner.OnBurstWorkerExit(Self);
@@ -976,27 +927,6 @@ begin
   end;
 end;
 
-// ---------------------------- DEQUEUE TASK (FIX QUEUEDEPTH) ----------------------------
-
-function TCommonThreadPool.DequeueTask: IThreadTask;
-var
-  P, Kind: Integer;
-begin
-  Result := nil;
-  for P := PRIORITY_MAX downto 0 do begin
-    TLockDiagnostics.CriticalSectionEnter(FQueueLocks[P], 'TCommonThreadPool.Queue');
-    try
-      if FQueues[P].Count > 0 then begin
-        Result := FQueues[P].Dequeue;
-        Kind := GetKind(Result);
-        IncMetric(Kind, FMetrics[Kind].QueueDepth, -1); // FIX
-        Exit;
-      end;
-    finally
-      TLockDiagnostics.CriticalSectionExit(FQueueLocks[P], 'TCommonThreadPool.Queue');
-    end;
-  end;
-end;
 // ---------------------------- TAnonymousThreadTask ----------------------------
 
 constructor TAnonymousThreadTask.Create(
@@ -1266,9 +1196,6 @@ begin
     Exit; // or raise exception, depending on your design
 
   if Task = nil then begin
-{$IFDEF DEBUG}
-    Log('ThreadPool.Enqueue skipped: Task=nil', etDebug);
-{$ENDIF}
     Exit;
   end;
 
@@ -1297,9 +1224,6 @@ begin
       FillChar(Metrics^, SizeOf(TThreadPoolMetrics), 0);
       FMetrics.Add(Kind, Metrics);
 
-{$IFDEF DEBUG}
-      Log(Format('ThreadPool.Metrics created (Kind=%d)', [Kind]), etDebug);
-{$ENDIF}
     end;
   finally
     TLockDiagnostics.CriticalSectionExit(FMetricsCS, 'TCommonThreadPool.Metrics');
@@ -1309,15 +1233,6 @@ begin
   if not AllowByRate(Kind) then begin
     IncMetric(Kind, FMetrics[Kind].Throttled);
 
-{$IFDEF DEBUG}
-    Log(
-        Format(
-            'Rate limit hit (Kind=%d Key=%x Priority=%d Drop=%s)',
-            [Kind, TaskKey, PriorityValue, BoolToStr(FDropTaskOnThrottle, True)]
-        ),
-        etDebug
-    );
-{$ENDIF}
 
     if FDropTaskOnThrottle then begin
       IncMetric(Kind, FMetrics[Kind].Dropped);
@@ -1340,8 +1255,6 @@ begin
     P := PriorityValue;
 
   { Enqueue task }
-  Log('TP Task before enqueue=%p Kind=%d Key=%x Priority=%d',
-    [Pointer(Task), Kind, TaskKey, PriorityValue], etDebug);
   TLockDiagnostics.CriticalSectionEnter(FQueueLocks[P], 'TCommonThreadPool.Queue');
   try
     FQueues[P].Enqueue(Task);
@@ -1358,32 +1271,12 @@ begin
   finally
     TLockDiagnostics.CriticalSectionExit(FQueueLocks[P], 'TCommonThreadPool.Queue');
   end;
-  Log('TP Task after enqueue=%p Kind=%d Key=%x Priority=%d',
-    [Pointer(Task), Kind, TaskKey, PriorityValue], etDebug);
 
-{$IFDEF DEBUG}
-  Log(
-      Format(
-          'ThreadPool.Enqueue OK (Kind=%d Key=%x Priority=%d QueuePrio=%d QueueDepth=%d)',
-          [Kind, TaskKey, PriorityValue, P, FMetrics[Kind].QueueDepth]
-      ),
-      etDebug
-  );
-{$ENDIF}
 
   { Burst worker }
   if not IsRequeue then begin
     try
       if (PriorityValue >= 5) and (FWorkersIdle = 0) and (FWorkersTotal < FMaxWorkers + FBurstLimit) then begin
-{$IFDEF DEBUG}
-        Log(
-            Format(
-                'ThreadPool.SpawnBurstWorker (Reason=HighPriority Kind=%d Key=%x Workers=%d Idle=%d)',
-                [Kind, TaskKey, FWorkersTotal, FWorkersIdle]
-            ),
-            etDebug
-        );
-{$ENDIF}
 
         SpawnBurstWorker;
       end
@@ -1460,9 +1353,6 @@ begin
   finally
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-  Log(Format('[Q-IN] Kind=%d Key=%x QCount=%d', [Task.Kind, Task.Key, Q.Count]), etInfo);
-{$ENDIF}
 
   FQueueEvent.SetEvent;
 end;
@@ -1696,7 +1586,6 @@ var
   Q: TQueue<IThreadTask>;
   LShouldWake: Boolean;
 begin
-  LShouldWake := False;
 
   TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
   try
@@ -1709,9 +1598,6 @@ begin
 
     FActiveByKind[Kind] := V;
     LShouldWake := FQuotaQueues.TryGetValue(Kind, Q) and (Q.Count > 0);
-{$IFDEF DEBUG}
-    Log(Format('[LEAVE] Kind=%d Active=%d->%d', [Kind, V + 1, V]), etDebug);
-{$ENDIF}
   finally
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
@@ -2005,16 +1891,10 @@ begin
 
     Active := FActiveByKind[Kind];
     if Active >= Quota then begin
-{$IFDEF DEBUG}
-      Log(Format('[ENTER  Active >= Quota false] Kind=%d Active=%d->%d', [Kind, Active, Active + 1]), etDebug);
-{$ENDIF}
       Exit(False);
     end;
 
     FActiveByKind[Kind] := Active + 1;
-{$IFDEF DEBUG}
-    Log(Format('[ENTER true] Kind=%d Active=%d->%d', [Kind, Active, Active + 1]), etDebug);
-{$ENDIF}
   finally
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
@@ -2025,9 +1905,6 @@ var
   Pair: TPair<Integer, TQueue<IThreadTask>>;
   Kind, Active, Quota: Integer;
 begin
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-  Log(Format('[TRY-QUOTA] WorkersIdle=%d QuotaQueues=%d', [FWorkersIdle, FQuotaQueues.Count]), etDebug);
-{$ENDIF}
   Result := nil;
   AReservedKind := -1;
 
@@ -2051,15 +1928,6 @@ begin
       Result := Pair.Value.Dequeue;
       FActiveByKind.AddOrSetValue(Kind, Active + 1);
       AReservedKind := Kind;
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-      Log(
-          Format(
-              '[Q-OUT] Kind=%d Key=%x Active=%d Quota=%d Remain=%d',
-              [Result.Kind, Result.Key, Active + 1, Quota, Pair.Value.Count]
-          ),
-          etInfo
-      );
-{$ENDIF}
       Exit;
     end;
   finally
@@ -2095,15 +1963,6 @@ begin
     Result := Q.Dequeue;
     FActiveByKind.AddOrSetValue(Kind, Active + 1);
     AReservedKind := Kind;
-{$IFDEF THREADPOOL_VERBOSE_LOG}
-    Log(
-        Format(
-            '[Q-OUT] Kind=%d Key=%x Active=%d Quota=%d Remain=%d',
-            [Result.Kind, Result.Key, Active + 1, Quota, Q.Count]
-        ),
-        etInfo
-    );
-{$ENDIF}
   finally
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
@@ -2164,17 +2023,7 @@ var
   LStartTick: UInt64;
 begin
   LStartTick := TThread.GetTickCount64;
-  Log(
-      Format('[NEWS_STATS] WORKER_LOCK WAIT Lock=%p Pool=%p Thread=%d Tick=%d',
-        [Pointer(@FWorkerCS), Pointer(Self), TThread.CurrentThread.ThreadID, LStartTick]),
-      etDebug
-  );
   TLockDiagnostics.CriticalSectionEnter(FWorkerCS, 'TCommonThreadPool.Worker');
-  Log(
-      Format('[NEWS_STATS] WORKER_LOCK ACQUIRED Lock=%p Pool=%p Thread=%d WaitMs=%d',
-        [Pointer(@FWorkerCS), Pointer(Self), TThread.CurrentThread.ThreadID, TThread.GetTickCount64 - LStartTick]),
-      etDebug
-  );
   try
     Result.MinWorkers := FMinWorkers;
     Result.MaxWorkers := FMaxWorkers;
@@ -2186,17 +2035,7 @@ begin
     Result.DynamicWorkers := FDynamicCount;
     Result.BurstWorkers := FWorkersBurst;
   finally
-    Log(
-        Format('[NEWS_STATS] WORKER_LOCK RELEASING Lock=%p Pool=%p Thread=%d HeldMs=%d',
-          [Pointer(@FWorkerCS), Pointer(Self), TThread.CurrentThread.ThreadID, TThread.GetTickCount64 - LStartTick]),
-        etDebug
-    );
     TLockDiagnostics.CriticalSectionExit(FWorkerCS, 'TCommonThreadPool.Worker');
-    Log(
-        Format('[NEWS_STATS] WORKER_LOCK RELEASED Lock=%p Pool=%p Thread=%d',
-          [Pointer(@FWorkerCS), Pointer(Self), TThread.CurrentThread.ThreadID]),
-        etDebug
-    );
   end;
 end;
 
