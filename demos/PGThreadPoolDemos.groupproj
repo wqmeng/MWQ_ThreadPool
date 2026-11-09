@@ -1,0 +1,48 @@
+﻿<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+    <PropertyGroup>
+        <ProjectGuid>{89E0EC3E-3D99-4DF9-BEE1-16334457B8EA}</ProjectGuid>
+    </PropertyGroup>
+    <ItemGroup>
+        <Projects Include="..\packages\D12\MWQ_ThreadPool.dproj">
+            <Dependencies/>
+        </Projects>
+        <Projects Include="PoolDemoFMX\TPoolDemoFMX.dproj">
+            <Dependencies/>
+        </Projects>
+    </ItemGroup>
+    <ProjectExtensions>
+        <Borland.Personality>Default.Personality.12</Borland.Personality>
+        <Borland.ProjectType/>
+        <BorlandProject>
+            <Default.Personality/>
+        </BorlandProject>
+    </ProjectExtensions>
+    <Target Name="MWQ_ThreadPool">
+        <MSBuild Projects="..\packages\D12\MWQ_ThreadPool.dproj"/>
+    </Target>
+    <Target Name="MWQ_ThreadPool:Clean">
+        <MSBuild Projects="..\packages\D12\MWQ_ThreadPool.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="MWQ_ThreadPool:Make">
+        <MSBuild Projects="..\packages\D12\MWQ_ThreadPool.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="TPoolDemoFMX">
+        <MSBuild Projects="PoolDemoFMX\TPoolDemoFMX.dproj"/>
+    </Target>
+    <Target Name="TPoolDemoFMX:Clean">
+        <MSBuild Projects="PoolDemoFMX\TPoolDemoFMX.dproj" Targets="Clean"/>
+    </Target>
+    <Target Name="TPoolDemoFMX:Make">
+        <MSBuild Projects="PoolDemoFMX\TPoolDemoFMX.dproj" Targets="Make"/>
+    </Target>
+    <Target Name="Build">
+        <CallTarget Targets="MWQ_ThreadPool;TPoolDemoFMX"/>
+    </Target>
+    <Target Name="Clean">
+        <CallTarget Targets="MWQ_ThreadPool:Clean;TPoolDemoFMX:Clean"/>
+    </Target>
+    <Target Name="Make">
+        <CallTarget Targets="MWQ_ThreadPool:Make;TPoolDemoFMX:Make"/>
+    </Target>
+    <Import Project="$(BDS)\Bin\CodeGear.Group.Targets" Condition="Exists('$(BDS)\Bin\CodeGear.Group.Targets')"/>
+</Project>

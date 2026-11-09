@@ -1,0 +1,149 @@
+object frmThreadPoolDemo: TfrmThreadPoolDemo
+  Left = 0
+  Top = 0
+  Caption = 'MWQ Thread Pool: Concurrency and Adaptive Scaling Dashboard'
+  ClientHeight = 868
+  ClientWidth = 860
+  FormFactor.Width = 320
+  FormFactor.Height = 480
+  FormFactor.Devices = [Desktop]
+  OnCreate = FormCreate
+  OnDestroy = FormDestroy
+  DesignerMasterStyle = 0
+  object pnlTop: TPanel
+    Align = Top
+    Size.Width = 860.000000000000000000
+    Size.Height = 65.000000000000000000
+    Size.PlatformDefault = False
+    TabOrder = 0
+    object btnStartProduce: TButton
+      Position.X = 16.000000000000000000
+      Position.Y = 16.000000000000000000
+      Size.Width = 120.000000000000000000
+      Size.Height = 33.000000000000000000
+      Size.PlatformDefault = False
+      TabOrder = 0
+      Text = 'Start Task Stream'
+      OnClick = btnStartProduceClick
+    end
+    object btnStopProduce: TButton
+      Enabled = False
+      Position.X = 148.000000000000000000
+      Position.Y = 16.000000000000000000
+      Size.Width = 120.000000000000000000
+      Size.Height = 33.000000000000000000
+      Size.PlatformDefault = False
+      TabOrder = 1
+      Text = 'Stop and Drain'
+      OnClick = btnStopProduceClick
+    end
+    object chkBurstTrigger: TCheckBox
+      IsChecked = True
+      Position.X = 285.000000000000000000
+      Position.Y = 22.000000000000000000
+      Size.Width = 190.000000000000000000
+      Size.Height = 21.000000000000000000
+      Size.PlatformDefault = False
+      TabOrder = 2
+      Text = 'Enable P7 Burst Tasks'
+    end
+    object lblProduceStatus: TLabel
+      Position.X = 490.000000000000000000
+      Position.Y = 22.000000000000000000
+      Size.Width = 350.000000000000000000
+      Size.Height = 21.000000000000000000
+      Size.PlatformDefault = False
+      Text = 'Status: Idle'
+      TabOrder = 3
+    end
+  end
+  object pnlStatus: TPanel
+    Align = Bottom
+    Position.Y = 833.000000000000000000
+    Size.Width = 860.000000000000000000
+    Size.Height = 35.000000000000000000
+    Size.PlatformDefault = False
+    TabOrder = 1
+    object lblVerification: TLabel
+      Align = Client
+      Margins.Left = 10.000000000000000000
+      Size.Width = 850.000000000000000000
+      Size.Height = 35.000000000000000000
+      Size.PlatformDefault = False
+      TextSettings.Font.StyleExt = {00070000000000000004000000}
+      Text = 'Ready'
+      TabOrder = 0
+    end
+  end
+  object lytMain: TLayout
+    Align = Client
+    Size.Width = 860.000000000000000000
+    Size.Height = 768.000000000000000000
+    Size.PlatformDefault = False
+    TabOrder = 2
+    object gbWorkers: TGroupBox
+      Align = Top
+      Margins.Left = 8.000000000000000000
+      Margins.Top = 8.000000000000000000
+      Margins.Right = 8.000000000000000000
+      Position.X = 8.000000000000000000
+      Position.Y = 8.000000000000000000
+      Size.Width = 844.000000000000000000
+      Size.Height = 457.000000000000000000
+      Size.PlatformDefault = False
+      Text = ' Worker Activity (Green: Idle | Orange: Busy | Red: Burst) '
+      TabOrder = 0
+      object flowWorkers: TFlowLayout
+        Align = Client
+        Padding.Top = 10.000000000000000000
+        Margins.Left = 6.000000000000000000
+        Margins.Top = 6.000000000000000000
+        Margins.Right = 6.000000000000000000
+        Margins.Bottom = 6.000000000000000000
+        Size.Width = 832.000000000000000000
+        Size.Height = 445.000000000000000000
+        Size.PlatformDefault = False
+        TabOrder = 0
+        Justify = Left
+        JustifyLastLine = Left
+        FlowDirection = LeftToRight
+      end
+    end
+    object gbQueues: TGroupBox
+      Align = Client
+      Padding.Top = 10.000000000000000000
+      Margins.Left = 8.000000000000000000
+      Margins.Top = 8.000000000000000000
+      Margins.Right = 8.000000000000000000
+      Margins.Bottom = 8.000000000000000000
+      Size.Width = 844.000000000000000000
+      Size.Height = 287.000000000000000000
+      Size.PlatformDefault = False
+      Text = 'Runtime Metrics and Quota Statistics'
+      TabOrder = 1
+      object memStats: TMemo
+        Touch.InteractiveGestures = [Pan, LongTap]
+        DataDetectorTypes = []
+        ReadOnly = True
+        TextSettings.Font.Family = 'Consolas'
+        Align = Client
+        Margins.Left = 6.000000000000000000
+        Margins.Top = 6.000000000000000000
+        Margins.Right = 6.000000000000000000
+        Margins.Bottom = 6.000000000000000000
+        Size.Width = 832.000000000000000000
+        Size.Height = 265.000000000000000000
+        Size.PlatformDefault = False
+        TabOrder = 0
+        Viewport.Width = 828.000000000000000000
+        Viewport.Height = 261.000000000000000000
+      end
+    end
+  end
+  object tmrDashboard: TTimer
+    Interval = 100
+    OnTimer = tmrDashboardTimer
+    Left = 400
+    Top = 300
+  end
+end
