@@ -3,6 +3,7 @@
 interface
 
 uses
+  Winapi.Windows,
   System.Classes,
   System.SysUtils,
   System.SyncObjs,
@@ -127,11 +128,14 @@ type
         FKind: TWorkerKind;
         FTaskKind: Integer;
         FLastActiveTick: UInt64;
+        FExitEvent: TEvent;
         procedure SetState(AState: TWorkerState);
       protected
         procedure Execute; override;
       public
         constructor Create(AOwner: TCommonThreadPool);
+        destructor Destroy; override;
+        procedure SignalExit;
       public
         property State: TWorkerState read FState write FState;
         property LastActiveTick: UInt64 read FLastActiveTick;
@@ -147,7 +151,7 @@ type
 
     FQueues: array[0..PRIORITY_MAX] of TQueue<IThreadTask>;
     FQueueLocks: array[0..PRIORITY_MAX] of TCriticalSection;
-    FQueueEvent: TEvent;
+    FTaskAvailableEvent: TEvent; // Auto-reset 唤醒提示
     FQueueDepth: Integer;
     FQueueQuota: Integer;
 
@@ -198,6 +202,8 @@ type
     function TryEnterKind(Kind: Integer): Boolean;
     procedure LeaveKind(Kind: Integer);
 
+    procedure WakeupIdleWorkerIfNeeded;
+
     procedure IncMetric(Kind: Integer; var Field: Int64; Delta: Int64 = 1);
     procedure _RegisterTaskKind(
         AKind: Integer;
@@ -218,7 +224,6 @@ type
     procedure EnqueueQuotaTask(const Task: IThreadTask);
     procedure OnBurstWorkerExit(Worker: TWorker);
     function HasKindQuota(Kind: Integer): Boolean;
-    procedure CheckScale;
     procedure SpawnWorker;
     procedure RetireIdleWorker;
     procedure SpawnBurstWorker;
@@ -234,6 +239,7 @@ type
     function CpuAllowsScaleUp(Limit: Integer): Boolean;
     procedure SetUseCpuUsage(const Value: Boolean);
     procedure _Stop(Wait: Boolean = True);
+    function RetireSelf(AWorker: TWorker): Boolean;
   protected
   public
     class function GetInstance: TCommonThreadPool;
@@ -258,7 +264,9 @@ type
         DefaultPriority: Byte = 0
     ); static;
     class procedure CancelByOwner(Owner: UIntPtr); static;
+    // 2. 静态类方法（仅供无实例代码访问单例使用）
     class function GetWorkerStats: TThreadPoolWorkerStats;
+    class function GetMetricsSummary: TThreadPoolMetrics; static;
     class procedure StopAccepting;
     class procedure Stop(Wait: Boolean = True);
     class function IsStopped: Boolean;
@@ -269,59 +277,51 @@ type
     destructor Destroy; override;
 
     procedure Enqueue(const Task: IThreadTask; const IsRequeue: Boolean = False);
+    procedure EnqueueFunc(
+        const AFunc: TFunc<Boolean>;
+        APriority: Byte = 0;
+        AKind: Integer = 0;
+        ATaskOwner: UIntPtr = 0;
+        AKey: UIntPtr = 0;
+        ADeadlineTick: UInt64 = 0;
+        ACanRetry: Boolean = False;
+        AContext: TObject = nil;
+        const AContextLease: IInterface = nil
+    );
 
     procedure SetRateLimit(Kind: Integer; Capacity, RefillPerSec: Int64);
     procedure SetKindQuota(Kind: Integer; MaxWorkers: Integer);
+    procedure RegisterKind(
+        AKind: Integer;
+        const AName: string;
+        MaxWorkers: Integer;
+        RateCapacity, RateRefillPerSec: Int64;
+        DefaultPriority: Byte = 0
+    );
 
+    procedure CheckScale;
     function MetricsSnapshot: TDictionary<Integer, PThreadPoolMetrics>;
     procedure CancelByKey(Key: UIntPtr);
     procedure AddMetrics(var Dst: TThreadPoolMetrics; const Src: TThreadPoolMetrics);
-    function GetMetricsSummary: TThreadPoolMetrics;
+    function GetMetricsSummaryInternal: TThreadPoolMetrics;
     function GetMetricsByKind: TDictionary<Integer, TThreadPoolMetrics>;
     function GetKindConfig(const AKind: Integer; out KindCfg: TTaskKindConfig): Boolean;
     function GetMetricsForKind(Kind: Integer; out Metrics: TThreadPoolMetrics): Boolean;
     function AvgExecTimeUs(const M: TThreadPoolMetrics): Double;
     function DumpThreadPoolStats: string;
 
+    // 1. 实例专用的统计方法（方法名避免与 class 静态方法完全重名，彻底防止编译器误绑）
+    function GetStats: TThreadPoolWorkerStats;
+    function GetMetrics: TThreadPoolMetrics;
+
+    property MinWorkers: Integer read FMinWorkers write FMinWorkers;
+    property MaxWorkers: Integer read FMaxWorkers write FMaxWorkers;
     property QueueDepth: Integer read FQueueDepth;
     property BurstLimit: Integer read FBurstLimit write FBurstLimit;
     property IdleTimeoutMs: Cardinal read FIdleTimeoutMs write FIdleTimeoutMs;
     property MaxRetry: Integer read FMaxRetry write FMaxRetry;
     property CurrentCpuUsage: Single read FCachedCpu;
     property UseCpuUsage: Boolean read FUseCpuUsage write SetUseCpuUsage;
-    {**
-  FDropTaskOnThrottle:
-
-  Controls behavior when a task is rejected by rate limiting.
-
-  When FALSE (DEFAULT, SAFE):
-    - Tasks are NEVER dropped.
-    - Rate-limited tasks will be delayed or re-queued.
-    - Guarantees at-least-once execution.
-    - QueueDepth and metrics remain accurate.
-    - Suitable for business logic, persistence, messaging, and trading systems.
-
-  When TRUE (DANGEROUS):
-    - Tasks rejected by rate limiting are SILENTLY DROPPED.
-    - Dropped tasks are NOT executed, NOT retried, and NOT queued.
-    - QueueDepth will NOT reflect dropped tasks.
-    - Can cause data loss, missing jobs, and inconsistent system state.
-    - Use ONLY for best-effort, fire-and-forget workloads
-      (e.g. telemetry, statistics sampling, debug logging).
-
-  WARNING:
-    Enabling this flag changes throttling into dropping.
-    This can look like worker starvation or deadlock during debugging.
-
-  NEVER enable this for:
-    - Financial transactions
-    - Database writes
-    - Message delivery
-    - User-visible actions
-    - Any task requiring reliability
-
-  Default: FALSE
-**}
     property DropTaskOnThrottle: Boolean read FDropTaskOnThrottle write FDropTaskOnThrottle;
     property Stopped: Boolean read FStopped;
     property OnTaskFinished: TOnTaskFinished read FOnTaskFinished write FOnTaskFinished;
@@ -347,8 +347,7 @@ type
         const AFunc: TFunc<Boolean>;
         APriority: Byte;
         AKind: Integer;
-        AOwner: UIntPtr;
-        AKey: UIntPtr;
+        AOwner, AKey: UIntPtr;
         ADeadlineTick: UInt64;
         ACanRetry: Boolean;
         AContext: TObject;
@@ -394,6 +393,22 @@ begin
   FOwner := AOwner;
   FState := wsIdle;
   FKind := wkBase;
+  FLastActiveTick := TThread.GetTickCount64;
+  // ManualReset = True, 确保触发后始终保持信号状态直到线程终止
+  FExitEvent := TEvent.Create(nil, True, False, '');
+end;
+
+destructor TCommonThreadPool.TWorker.Destroy;
+begin
+  FExitEvent.Free;
+  inherited Destroy;
+end;
+
+procedure TCommonThreadPool.TWorker.SignalExit;
+begin
+  Terminate;
+  if Assigned(FExitEvent) then
+    FExitEvent.SetEvent;
 end;
 
 procedure TCommonThreadPool.TWorker.SetState(AState: TWorkerState);
@@ -439,6 +454,7 @@ function WorkerKindToStr(K: TWorkerKind): string;
 begin
   case K of
     wkBase: Result := 'Base';
+    wkDynamic: Result := 'Dynamic';
     wkQuota: Result := 'Quota';
     wkBurst: Result := 'Burst';
   else
@@ -449,6 +465,8 @@ end;
 
 procedure TCommonThreadPool.TWorker.Execute;
 var
+  WaitHandles: array[0..1] of THandle;
+  WaitRes: DWORD;
   Task: IThreadTask;
   LRetry: Integer;
   StartTick, Latency: UInt64;
@@ -463,13 +481,14 @@ var
   LKeyLock: TKeyLock;
 begin
 {$IFDEF DEBUG}
-  Tid := TThread.CurrentThread.ThreadID;;
+  Tid := TThread.CurrentThread.ThreadID;
 {$ENDIF}
+  WaitHandles[0] := FExitEvent.Handle;
+  WaitHandles[1] := FOwner.FTaskAvailableEvent.Handle;
+
   SetState(wsBusy);
 
-
   while not Terminated do begin
-    // Fast exit on pool stop
     if FOwner.FStopping then
       Break;
 
@@ -485,19 +504,21 @@ begin
       end;
     end
     else if Self.FKind = wkQuota then
-      { High-priority control tasks must not wait behind quota work. }
       Task := FOwner.DequeueRunnableTaskMinPriority(5)
     else
       Task := FOwner.DequeueRunnableTask;
 
+    if (Self.FKind = wkDynamic) and (Task <> nil) and FOwner.HasKindQuota(Task.Kind) then begin
+      FOwner.EnqueueQuotaTask(Task);
+      Task := nil;
+    end;
+
     { STEP 2: Quota task }
     if Task = nil then begin
       if Self.FKind = wkQuota then
-        //        Task := FOwner.TryTakeQuotaTaskByKind(Kind)
         Task := FOwner.TryTakeQuotaTaskByKind(FTaskKind, LReservedKind)
-      else
+      else if Self.FKind = wkBase then
         Task := FOwner.TryTakeQuotaTaskAny(LReservedKind);
-
       if Task <> nil then begin
         LQuotaEntered := LReservedKind >= 0;
 
@@ -509,7 +530,6 @@ begin
         end;
       end
       else begin
-
         if (Self.FKind = wkQuota) then begin
           Task := FOwner.TryTakeQuotaTaskAny(LReservedKind);
 
@@ -519,33 +539,68 @@ begin
           end
           else begin
             Task := FOwner.DequeueRunnableTask;
-            //            Self.FKind := wkBase;
-            //            Self.FTaskKind := -1;
-            //            Dec(FOwner.FQuotaCount);
-            //            Inc(FOwner.FBaseCount);
           end;
         end;
       end;
     end;
 
-    { STEP 3: Wait }
+    { STEP 3: Wait via WaitForMultipleObjects }
     if Task = nil then begin
-
-      //      FLastActiveTick := GetTickCount64;
       SetState(wsIdle);
-      if not FOwner.FStopping then begin
-        FOwner.FQueueEvent.ResetEvent;
-        if not FOwner.FStopping then
-          FOwner.FQueueEvent.WaitFor(250);
-      end;
 
-
-      // Idle timeout exit logic (burst / dynamic workers)
       if FOwner.FStopping or Terminated then
         Break;
-      SetState(wsBusy);
-      Continue;
+
+      // 1. 在真正休眠前，先用绝对时间检查一次自己是不是早就该退休了
+      // 这样即便被假唤醒，只要没领到活且时间超了，也会立即退役，不会重新睡下！
+      var LNowTick := TThread.GetTickCount64;
+      var LLastTick := FLastActiveTick;
+      if (FOwner.FWorkersTotal > FOwner.FMinWorkers)
+          and (LNowTick >= LLastTick)
+          and (LNowTick - LLastTick >= FOwner.FIdleTimeoutMs) then
+      begin
+        if FOwner.RetireSelf(Self) then
+          Break;
+      end;
+
+      //      // 索引 0 (FExitEvent) 优先级高于 索引 1 (FTaskAvailableEvent)
+      //      WaitRes := WaitForMultipleObjects(2, @WaitHandles[0], False, INFINITE);
+      // 关键改动：不再无限死等，而是最多等待 FIdleTimeoutMs (例如 1500ms)
+      WaitRes := WaitForMultipleObjects(2, @WaitHandles[0], False, FOwner.FIdleTimeoutMs);
+
+      case WaitRes of
+        WAIT_OBJECT_0: // 定向退出事件触发
+          Break;
+
+        WAIT_OBJECT_0 + 1: // 任务通知触发（Auto-Reset 此时已自动复位）
+        begin
+          if FOwner.FStopping or Terminated then
+            Break;
+          //          SetState(wsBusy);
+          // 醒来后继续循环尝试领任务；如果领不到，下一次进入 STEP 3 时
+          // 上面的绝对时间检查就会直接判定超期自退役！
+          Continue;
+        end;
+
+        WAIT_TIMEOUT: // 超时自检退出！
+        begin
+          // 如果当前总数大于设定的 MinWorkers，说明自己属于冗余 Worker，直接自毁退出
+          if (FOwner.FWorkersTotal > FOwner.FMinWorkers) and (not FOwner.FStopping) then begin
+            // 从池管理列表中将自己安全解绑
+            if FOwner.RetireSelf(Self) then
+              Break;
+          end;
+          Continue;
+        end;
+      else
+        // 遇到句柄失效或其他系统级异常直接跳出
+        Break;
+      end;
     end;
+
+    // 真正领到活了，标记为 Busy，并更新活跃时间
+    SetState(wsBusy);
+    FLastActiveTick := TThread.GetTickCount64;
 
     { STEP 4: Cancelled }
     if Task.IsCancelled then begin
@@ -560,7 +615,6 @@ begin
 
     { STEP 5: Deadline }
     if (Task.DeadlineTick > 0) and (GetTickCount64 > Task.DeadlineTick) then begin
-
       Task.Cancel;
       if LQuotaEntered then begin
         FOwner.LeaveKind(Kind);
@@ -570,27 +624,12 @@ begin
       Continue;
     end;
 
-    //    { Rate limited }
-    //    if not FOwner.AllowByRate(Kind) then begin
-    //      FOwner.IncMetric(Kind, FOwner.FMetrics[Kind].Throttled);
-    //
-    // {$IFDEF DEBUG}
-    //      Log(Format('Rate limited → requeue [TID=%d Kind=%d Key=%x]', [GetCurrentThreadId, Kind, Task.Key]), etDebug);
-    // {$ENDIF}
-    //
-    //      FOwner.Enqueue(Task, True);
-    //      Sleep(1);
-    //      Continue;
-    //    end;
-
     { STEP 6: Quota }
     if (Self.FKind = wkQuota) or FOwner.HasKindQuota(Kind) then begin
       if (not LQuotaEntered) and (not FOwner.TryEnterKind(Kind)) then begin
-
         FOwner.IncMetric(Kind, FOwner.FMetrics[Kind].QuotaDenied);
         FOwner.EnqueueQuotaTask(Task);
 
-        // Quota Full. Change from wkQuota to wkBase;
         if Self.FKind = wkQuota then begin
           Self.FKind := wkBase;
           Self.FTaskKind := -1;
@@ -598,12 +637,11 @@ begin
           Inc(FOwner.FBaseCount);
         end;
 
-        Continue; // ? IMPORTANT: continue, never break
+        Continue;
       end;
 
       LQuotaEntered := True;
 
-      // Deal Quota, Change from wkBase to wkQuota;
       if Self.FKind = wkBase then begin
         Self.FKind := wkQuota;
         Self.FTaskKind := Kind;
@@ -618,7 +656,7 @@ begin
     LKeyLock := FOwner.EnterKey(LKey);
     try
       LRetry := 0;
-      StartTick := GetTickCount64;
+      StartTick := TThread.GetTickCount64;
       FOwner.IncMetric(Kind, FOwner.FMetrics[Kind].Started);
 
       while True do begin
@@ -628,7 +666,7 @@ begin
           on E: Exception do begin
             LResult := TTaskResult.trFailed;
             FOwner.DoTaskExcept(Task);
-            break; // exit current task
+            break;
           end;
         end;
 
@@ -651,20 +689,20 @@ begin
         Sleep(BackoffMs(LRetry));
       end;
 
-      Latency := (GetTickCount64 - StartTick) * 1000;
+      var LEndTick := TThread.GetTickCount64;
+      if LEndTick >= StartTick then
+        Latency := (LEndTick - StartTick) * 1000
+      else
+        Latency := 0;
       FOwner.IncMetric(Kind, FOwner.FMetrics[Kind].ExecTimeUsTotal, Latency);
-
-      //      if Task.TaskDone then
       FOwner.IncMetric(Kind, FOwner.FMetrics[Kind].Completed);
 
       FOwner.DoTaskFinished(Task, LResult, LRetry, Latency);
 
     finally
       try
-        // Release the exact acquired instance, even if cleanup changes task state or raises.
         FOwner.LeaveKey(LKeyLock, LKey);
       finally
-        // A task closure can own lifetime leases; release them only after the key lock.
         Task.Cleanup;
       end;
 
@@ -674,24 +712,18 @@ begin
 
       if Self.FKind = wkQuota then begin
         if FOwner.FWorkersIdle <= 0 then begin
-          // No idle workers available.
-          // Return this worker to the global scheduler so that
-          // high-priority runnable tasks are not starved by
-          // quota-only processing.
-
           Self.FKind := wkBase;
           Self.FTaskKind := -1;
           Dec(FOwner.FQuotaCount);
           Inc(FOwner.FBaseCount);
         end;
       end;
-      FLastActiveTick := GetTickCount64;
+      FLastActiveTick := TThread.GetTickCount64;
       Self.FOwner.CheckScale;
     end;
   end;
 
   SetState(wsStopping);
-
 
   if Self.FKind = wkBurst then
     FOwner.OnBurstWorkerExit(Self);
@@ -729,14 +761,16 @@ begin
       Exit;
 
     if (L.Capacity <= 0) or (L.RefillPerSec <= 0) then
-      Exit; // explicitly disabled
+      Exit;
 
     Now := TThread.GetTickCount64;
-    Inc(L.Tokens, ((Now - L.LastTick) * L.RefillPerSec) div 1000);
+    if Now > L.LastTick then
+      Inc(L.Tokens, ((Now - L.LastTick) * L.RefillPerSec) div 1000);
     if L.Tokens > L.Capacity then
       L.Tokens := L.Capacity;
 
-    L.LastTick := Now;
+    if Now > L.LastTick then
+      L.LastTick := Now;
 
     if L.Tokens <= 0 then
       Result := False
@@ -779,7 +813,6 @@ begin
             TempQueue.Enqueue(Task);
         end;
 
-        // swap back
         FQueues[P].Free;
         FQueues[P] := TempQueue;
         TempQueue := nil;
@@ -805,7 +838,7 @@ procedure TCommonThreadPool.CheckScale;
 begin
   UpdateCpuUsage;
   // Scale UP
-  if ((FQueueDepth - FQueueQuota) > FBaseCount * 2)
+  if ((FQueueDepth - FQueueQuota) > (FBaseCount + FDynamicCount) * 2)
       and (FWorkersTotal < FMaxWorkers)
       and CpuAllowsScaleUp(CPU_BASE_LIMIT) then
     SpawnWorker;
@@ -831,7 +864,10 @@ begin
   FStopped := false;
   FAcceptingStopped := false;
   FTaskKinds := TDictionary<Integer, TTaskKindConfig>.Create;
-  FQueueEvent := TEvent.Create(nil, True, False, '');
+
+  // ManualReset = False (自动重置，唤醒一个 Worker 后系统内核原子清除信号)
+  // InitialState = False
+  FTaskAvailableEvent := TEvent.Create(nil, False, False, '');
 
   FDropTaskOnThrottle := False;
 
@@ -843,7 +879,6 @@ begin
     FQueueLocks[P] := TCriticalSection.Create;
   end;
 
-  // Values stay at stable addresses until all workers have joined during destruction.
   FKeyLocks := TObjectDictionary<UIntPtr, TKeyLock>.Create([doOwnsValues]);
   FKeyLockCS := TCriticalSection.Create;
   FWorkerCS := TCriticalSection.Create;
@@ -867,10 +902,9 @@ begin
   FMaxWorkers := CPU * 2;
 
   FBurstLimit := Max(2, CPU div 2);
-  FIdleTimeoutMs := 60_000; // 1 minutes idle timeout
+  FIdleTimeoutMs := 60_000;
   FMaxRetry := 2;
 
-  // CLAMP WorkerCount HERE
   WorkerCount := EnsureRange(WorkerCount, FMinWorkers, FMaxWorkers);
 
   SetLength(FWorkers, WorkerCount);
@@ -893,7 +927,7 @@ begin
   Result := nil;
 
   for P := PRIORITY_MAX downto 0 do begin
-    TLockDiagnostics.CriticalSectionEnter(FQueueLocks[P], 'TCommonThreadPool.Queue');
+    TLockDiagnostics.CriticalSectionEnter(FQueueLocks[P], 'TCommonThreadPool.Queue DequeueRunnableTask');
     try
       if FQueues[P].Count > 0 then begin
         Result := FQueues[P].Dequeue;
@@ -917,8 +951,9 @@ begin
     try
       if FQueues[P].Count > 0 then begin
         Result := FQueues[P].Dequeue;
+        Dec(FQueueDepth);
         Kind := GetKind(Result);
-        IncMetric(Kind, FMetrics[Kind].QueueDepth, -1); // FIX
+        IncMetric(Kind, FMetrics[Kind].QueueDepth, -1);
         Exit;
       end;
     finally
@@ -991,8 +1026,6 @@ begin
   except
     on E: Exception do begin
       FSuccess := False;
-      // Do not invoke the task again after an exception.  Retrying here
-      // bypasses the pool retry policy and can re-enter CEF or a one-shot task.
       raise;
     end;
   end;
@@ -1020,7 +1053,7 @@ end;
 
 procedure TAnonymousThreadTask.Cleanup;
 begin
-  FFunc := nil; // release closure
+  FFunc := nil;
 end;
 
 function TAnonymousThreadTask.Context: TObject;
@@ -1043,9 +1076,7 @@ var
   LCs: TPair<Integer, TCriticalSection>;
   LKeys: TArray<Integer>;
 begin
-  // 1. Stop workers
-  _Stop(True); // ALWAYS wait in destructor
-  FQueueEvent.SetEvent;
+  _Stop(True);
 
   for W in FWorkers do
     W.Free;
@@ -1057,13 +1088,11 @@ begin
     SetLength(FBurstWorkers, 0);
   end;
 
-  // 2. Free runnable queues and locks
   for I := 0 to PRIORITY_MAX do begin
     FQueues[I].Free;
     FQueueLocks[I].Free;
   end;
 
-  // 3. Free quota queues (MISSING ENTIRELY)
   TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
   try
     for Q in FQuotaQueues.Values do
@@ -1073,7 +1102,6 @@ begin
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
 
-  // 4. Free metrics
   TLockDiagnostics.CriticalSectionEnter(FMetricsCS, 'TCommonThreadPool.Metrics');
   try
     for P in FMetrics.Values do
@@ -1087,17 +1115,14 @@ begin
   if FCPU <> nil then
     FCPU.Free;
 
-  // 5. Free rate limiters
   FRateLimiters.Free;
   FRateCS.Free;
 
-  // 6. Free quota bookkeeping
   FActiveByKind.Free;
   FQuotaByKind.Free;
   FQuotaCS.Free;
 
-  // 7. Free synchronization + misc
-  FQueueEvent.Free;
+  FTaskAvailableEvent.Free;
   FTaskKinds.Free;
   FKeyLocks.Free;
   FKeyLockCS.Free;
@@ -1147,18 +1172,9 @@ begin
   if FStopping then
     Exit;
 
-  if Assigned(FOnTaskFinished) then begin
-    LTask := ATask; // pin interface reference
-    TThread.Queue(
-        nil,
-        procedure
-        begin
-          if FStopping then
-            Exit;
-          FOnTaskFinished(LTask, AResult, ARetryCount, AExecTimeUs);
-        end
-    );
-  end;
+  // 去掉 TThread.Queue，直接在工作线程执行用户回调（用户回调内使用 TInterlocked 保证线程安全）
+  if Assigned(FOnTaskFinished) then
+    FOnTaskFinished(ATask, AResult, ARetryCount, AExecTimeUs);
 end;
 
 function TCommonThreadPool.DumpThreadPoolStats: string;
@@ -1185,6 +1201,14 @@ begin
   end;
 end;
 
+procedure TCommonThreadPool.WakeupIdleWorkerIfNeeded;
+begin
+  // 消除空转积压：仅当池内确实有 Worker 正在休眠阻塞时才发出单次唤醒
+  // 忙碌中的 Worker 自带循环取任务机制，无需被提前喂入无意义的事件信号
+  if (FWorkersIdle > 0) and (not FStopping) and (not FAcceptingStopped) then
+    FTaskAvailableEvent.SetEvent;
+end;
+
 procedure TCommonThreadPool.Enqueue(const Task: IThreadTask; const IsRequeue: Boolean = False);
 var
   P, Kind: Integer;
@@ -1193,11 +1217,10 @@ var
   Metrics: PThreadPoolMetrics;
 begin
   if FAcceptingStopped or FStopping or FStopped then
-    Exit; // or raise exception, depending on your design
-
-  if Task = nil then begin
     Exit;
-  end;
+
+  if Task = nil then
+    Exit;
 
   Kind := GetKind(Task);
   TaskKey := Task.Key;
@@ -1216,23 +1239,19 @@ begin
     raise Exception.CreateFmt('Task kind %d is not registered', [Kind]);
   end;
 
-  { Ensure metrics entry exists }
   TLockDiagnostics.CriticalSectionEnter(FMetricsCS, 'TCommonThreadPool.Metrics');
   try
     if not FMetrics.TryGetValue(Kind, Metrics) then begin
       New(Metrics);
       FillChar(Metrics^, SizeOf(TThreadPoolMetrics), 0);
       FMetrics.Add(Kind, Metrics);
-
     end;
   finally
     TLockDiagnostics.CriticalSectionExit(FMetricsCS, 'TCommonThreadPool.Metrics');
   end;
 
-  { Rate limiting }
   if not AllowByRate(Kind) then begin
     IncMetric(Kind, FMetrics[Kind].Throttled);
-
 
     if FDropTaskOnThrottle then begin
       IncMetric(Kind, FMetrics[Kind].Dropped);
@@ -1241,43 +1260,32 @@ begin
 {$ENDIF}
       Exit;
     end;
-
-    // Safe path: requeue / delay
-    //    Enqueue(Task);
-    //    Sleep(1);
-    //    Exit;
   end;
 
-  { Normalize priority }
   if PriorityValue > PRIORITY_MAX then
     P := PRIORITY_MAX
   else
     P := PriorityValue;
 
-  { Enqueue task }
-  TLockDiagnostics.CriticalSectionEnter(FQueueLocks[P], 'TCommonThreadPool.Queue');
+  TLockDiagnostics.CriticalSectionEnter(FQueueLocks[P], 'TCommonThreadPool.Queue Enqueue');
   try
     FQueues[P].Enqueue(Task);
-    //    IncMetric(Kind, FMetrics[Kind].QueueDepth);
-    //    IncMetric(Kind, FMetrics[Kind].Enqueued);
+    Inc(FQueueDepth); // <-- 关键修复：必须递增全局待运行队列深度！
+
     if not IsRequeue then begin
       IncMetric(Kind, FMetrics[Kind].Enqueued);
       IncMetric(Kind, FMetrics[Kind].QueueDepth);
     end
     else begin
       IncMetric(Kind, FMetrics[Kind].Requeued);
-      // QueueDepth unchanged (already decremented)
     end;
   finally
     TLockDiagnostics.CriticalSectionExit(FQueueLocks[P], 'TCommonThreadPool.Queue');
   end;
 
-
-  { Burst worker }
   if not IsRequeue then begin
     try
       if (PriorityValue >= 5) and (FWorkersIdle = 0) and (FWorkersTotal < FMaxWorkers + FBurstLimit) then begin
-
         SpawnBurstWorker;
       end
       else begin
@@ -1289,7 +1297,36 @@ begin
     end;
   end;
 
-  FQueueEvent.SetEvent;
+  // 按需唤醒空闲 Worker
+  WakeupIdleWorkerIfNeeded;
+end;
+
+procedure TCommonThreadPool.EnqueueFunc(
+    const AFunc: TFunc<Boolean>;
+    APriority: Byte;
+    AKind: Integer;
+    ATaskOwner, AKey: UIntPtr;
+    ADeadlineTick: UInt64;
+    ACanRetry: Boolean;
+    AContext: TObject;
+    const AContextLease: IInterface
+);
+var
+  LConfig: TTaskKindConfig;
+  LEffectivePriority: Byte;
+begin
+  LEffectivePriority := APriority;
+  if (APriority = 0) and GetKindConfig(AKind, LConfig) then
+    LEffectivePriority := LConfig.DefaultPriority;
+
+  if LEffectivePriority > PRIORITY_MAX then
+    LEffectivePriority := PRIORITY_MAX;
+
+  // 直接提交给当前实例 Self，坚决不走 GetInstance 单例
+  Self.Enqueue(
+      TAnonymousThreadTask
+          .Create(AFunc, LEffectivePriority, AKind, ATaskOwner, AKey, ADeadlineTick, ACanRetry, AContext, AContextLease)
+  );
 end;
 
 class procedure TCommonThreadPool.EnqueueProc(
@@ -1320,8 +1357,7 @@ begin
 
   EnqueueTask(
       TAnonymousThreadTask
-          .Create(AFunc, LEffectivePriority, AKind, ATaskOwner, AKey, ADeadlineTick, ACanRetry,
-            AContext, AContextLease)
+          .Create(AFunc, LEffectivePriority, AKind, ATaskOwner, AKey, ADeadlineTick, ACanRetry, AContext, AContextLease)
   );
 end;
 
@@ -1335,26 +1371,18 @@ begin
 
   Kind := GetKind(Task);
 
-  // Ensure the quota queue exists
   TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
   try
     if not FQuotaQueues.TryGetValue(Kind, Q) then begin
       Q := TQueue<IThreadTask>.Create;
       FQuotaQueues.Add(Kind, Q);
     end;
-  finally
-    TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
-  end;
-
-  // Enqueue the task into the quota queue
-  TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
-  try
     Q.Enqueue(Task);
   finally
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
 
-  FQueueEvent.SetEvent;
+  WakeupIdleWorkerIfNeeded;
 end;
 
 procedure TCommonThreadPool.EnqueueRunnableTask(const Task: IThreadTask);
@@ -1365,21 +1393,18 @@ begin
     Exit;
 
   P := Task.Priority;
-
   if (P < 0) or (P > PRIORITY_MAX) then
     P := 0;
 
-  // Enqueue into runnable queue
   TLockDiagnostics.CriticalSectionEnter(FQueueLocks[P], 'TCommonThreadPool.Queue');
   try
     FQueues[P].Enqueue(Task);
-    Inc(FQueueDepth); // global runnable depth
+    Inc(FQueueDepth);
   finally
     TLockDiagnostics.CriticalSectionExit(FQueueLocks[P], 'TCommonThreadPool.Queue');
   end;
 
-  // Wake one sleeping worker
-  FQueueEvent.SetEvent;
+  WakeupIdleWorkerIfNeeded;
 end;
 
 class procedure TCommonThreadPool.EnqueueTask(const Task: IThreadTask);
@@ -1396,7 +1421,6 @@ begin
   if Key = 0 then
     Exit(nil);
 
-  // Already-admitted work still uses its Key lock while the pool is stopping.
   TLockDiagnostics.CriticalSectionEnter(FKeyLockCS, 'TCommonThreadPool.Key');
   try
     if not FKeyLocks.TryGetValue(Key, Result) then begin
@@ -1422,19 +1446,25 @@ begin
   end;
 
   if not Assigned(TCommonThreadPool.FInstance) then
-    TCommonThreadPool.FInstance := TCommonThreadPool.Create(4); // default 4 workers
+    TCommonThreadPool.FInstance := TCommonThreadPool.Create(4);
 
   Result := FInstance;
 end;
 
 function TCommonThreadPool.GetKind(const Task: IThreadTask): Integer;
 begin
-  Result := Task.Kind
+  Result := Task.Kind;
 end;
 
 function TCommonThreadPool.GetKindConfig(const AKind: Integer; out KindCfg: TTaskKindConfig): Boolean;
 begin
   Result := Assigned(FTaskKinds) and FTaskKinds.TryGetValue(AKind, KindCfg);
+end;
+
+function TCommonThreadPool.GetMetrics: TThreadPoolMetrics;
+begin
+  // 搬移原先 GetMetricsSummary 的汇总逻辑，但操作的是当前实例的 FMetricsCS、FQueues 与 FQuotaCS
+  Result := Self.GetMetricsSummaryInternal;
 end;
 
 function TCommonThreadPool.GetMetricsByKind: TDictionary<Integer, TThreadPoolMetrics>;
@@ -1448,7 +1478,7 @@ begin
   try
     for K in FMetrics.Keys do begin
       P := FMetrics[K];
-      Result.Add(K, P^); // copy
+      Result.Add(K, P^);
     end;
   finally
     TLockDiagnostics.CriticalSectionExit(FMetricsCS, 'TCommonThreadPool.Metrics');
@@ -1473,7 +1503,17 @@ begin
   end;
 end;
 
-function TCommonThreadPool.GetMetricsSummary: TThreadPoolMetrics;
+class function TCommonThreadPool.GetMetricsSummary: TThreadPoolMetrics;
+var
+  LPool: TCommonThreadPool;
+begin
+  FillChar(Result, SizeOf(Result), 0);
+  LPool := GetInstance;
+  if LPool <> nil then
+    Result := LPool.GetMetricsSummaryInternal;
+end;
+
+function TCommonThreadPool.GetMetricsSummaryInternal: TThreadPoolMetrics;
 var
   P: PThreadPoolMetrics;
   I: Integer;
@@ -1483,16 +1523,12 @@ begin
 
   TLockDiagnostics.CriticalSectionEnter(FMetricsCS, 'TCommonThreadPool.Metrics');
   try
-    // Aggregate per-kind execution metrics
     for P in FMetrics.Values do
       AddMetrics(Result, P^);
   finally
     TLockDiagnostics.CriticalSectionExit(FMetricsCS, 'TCommonThreadPool.Metrics');
   end;
 
-  // -----------------------------
-  // Runnable queue depth
-  // -----------------------------
   Result.RunnableQueue := 0;
   Result.QueueDepth := 0;
 
@@ -1501,9 +1537,6 @@ begin
     Inc(Result.QueueDepth, FQueues[I].Count);
   end;
 
-  // -----------------------------
-  // Quota queue depth
-  // -----------------------------
   Result.QuotaQueue := 0;
 
   TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
@@ -1515,6 +1548,12 @@ begin
   finally
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
+end;
+
+// 实例方法：直接返回当前 Self 对象的真实统计
+function TCommonThreadPool.GetStats: TThreadPoolWorkerStats;
+begin
+  Result := Self._GetWorkerStats;
 end;
 
 class function TCommonThreadPool.GetTaskKindConfig(AKind: Integer; out Cfg: TTaskKindConfig): Boolean;
@@ -1586,7 +1625,6 @@ var
   Q: TQueue<IThreadTask>;
   LShouldWake: Boolean;
 begin
-
   TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
   try
     if not FActiveByKind.TryGetValue(Kind, V) then
@@ -1602,8 +1640,8 @@ begin
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
 
-  if LShouldWake and (not FStopping) then
-    FQueueEvent.SetEvent;
+  if LShouldWake then
+    WakeupIdleWorkerIfNeeded;
 end;
 
 function TCommonThreadPool.MetricsSnapshot: TDictionary<Integer, PThreadPoolMetrics>;
@@ -1622,7 +1660,6 @@ var
 begin
   TLockDiagnostics.CriticalSectionEnter(FWorkerCS, 'TCommonThreadPool.Worker');
   try
-    // Remove from FBurstWorkers array
     for I := 0 to High(FBurstWorkers) do begin
       if FBurstWorkers[I] = Worker then begin
         for N := I to High(FBurstWorkers) - 1 do
@@ -1638,9 +1675,17 @@ begin
   finally
     TLockDiagnostics.CriticalSectionExit(FWorkerCS, 'TCommonThreadPool.Worker');
   end;
+end;
 
-  // Now safe to free (outside lock)
-  // Worker will self-destroy upon Execute exit; do not call Worker.Free here (calling WaitFor on Self deadlocks)
+procedure TCommonThreadPool.RegisterKind(
+    AKind: Integer;
+    const AName: string;
+    MaxWorkers: Integer;
+    RateCapacity, RateRefillPerSec: Int64;
+    DefaultPriority: Byte
+);
+begin
+  Self._RegisterTaskKind(AKind, AName, MaxWorkers, RateCapacity, RateRefillPerSec, DefaultPriority);
 end;
 
 class procedure TCommonThreadPool.RegisterTaskKind(
@@ -1663,10 +1708,9 @@ var
   I, J: Integer;
   Worker: TWorker;
   WorkerToRetire: TWorker;
-  NowTick: UInt64;
+  NowTick, LLastTick: UInt64;
   Len: Integer;
 begin
-  NowTick := TThread.GetTickCount64;
   WorkerToRetire := nil;
 
   TLockDiagnostics.CriticalSectionEnter(FWorkerCS, 'TCommonThreadPool.Worker');
@@ -1674,41 +1718,86 @@ begin
     if FWorkersTotal <= FMinWorkers then
       Exit;
 
+    NowTick := TThread.GetTickCount64;
     Len := Length(FWorkers);
 
     for I := Len - 1 downto 0 do begin
       Worker := FWorkers[I];
+      LLastTick := Worker.LastActiveTick;
 
       if (Worker.ThreadID <> TThread.CurrentThread.ThreadID)
           and (Worker.State = wsIdle)
-          and (NowTick - Worker.LastActiveTick >= FIdleTimeoutMs) then begin
+          and (NowTick >= LLastTick)
+          and (NowTick - LLastTick >= FIdleTimeoutMs)
+          and ((Worker.FKind = wkDynamic) or (FBaseCount + FQuotaCount > FMinWorkers)) then
+      begin
         WorkerToRetire := Worker;
         WorkerToRetire.SetState(wsStopping);
 
         Dec(FWorkersTotal);
-        Dec(FBaseCount);
-        if FBaseCount < 0 then
-          FBaseCount := 0;
+        case Worker.FKind of
+          wkBase: Dec(FBaseCount);
+          wkDynamic: Dec(FDynamicCount);
+          wkQuota: Dec(FQuotaCount);
+          wkBurst: Dec(FWorkersBurst);
+        end;
 
-        // Shift elements down
         for J := I to Len - 2 do
           FWorkers[J] := FWorkers[J + 1];
 
         SetLength(FWorkers, Len - 1);
-
-        Break; // retire ONE at a time
-      end
+        Break;
+      end;
     end;
   finally
     TLockDiagnostics.CriticalSectionExit(FWorkerCS, 'TCommonThreadPool.Worker');
   end;
 
   if WorkerToRetire <> nil then begin
-    // Terminate and free the worker outside lock to prevent deadlock
-    WorkerToRetire.Terminate;
-    FQueueEvent.SetEvent;
+    // 定向通知退役 Worker，彻底避免信号截胡和 WaitFor 死锁
+    WorkerToRetire.SignalExit;
     WorkerToRetire.WaitFor;
     WorkerToRetire.Free;
+  end;
+end;
+
+function TCommonThreadPool.RetireSelf(AWorker: TWorker): Boolean;
+var
+  I, Len: Integer;
+begin
+  Result := False;
+  TLockDiagnostics.CriticalSectionEnter(FWorkerCS, 'TCommonThreadPool.Worker');
+  try
+    if FWorkersTotal <= FMinWorkers then
+      Exit;
+    if (AWorker.FKind <> wkDynamic) and (FBaseCount + FQuotaCount <= FMinWorkers) then
+      Exit;
+
+    Len := Length(FWorkers);
+    for I := 0 to Len - 1 do begin
+      if FWorkers[I] = AWorker then begin
+        // 将后续元素前移并缩减数组长度
+        if I < Len - 1 then
+          Move(FWorkers[I + 1], FWorkers[I], (Len - 1 - I) * SizeOf(TWorker));
+        SetLength(FWorkers, Len - 1);
+        Dec(FWorkersTotal);
+        case AWorker.FKind of
+          wkBase: Dec(FBaseCount);
+          wkDynamic: Dec(FDynamicCount);
+          wkQuota: Dec(FQuotaCount);
+          wkBurst: Dec(FWorkersBurst);
+        end;
+        Result := True;
+        Break;
+      end;
+    end;
+  finally
+    TLockDiagnostics.CriticalSectionExit(FWorkerCS, 'TCommonThreadPool.Worker');
+  end;
+
+  if Result then begin
+    AWorker.FreeOnTerminate := True;
+    AWorker.Terminate;
   end;
 end;
 
@@ -1721,17 +1810,15 @@ begin
   TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
   try
     if MaxWorkers <= 0 then begin
-      // Disable quota
       FQuotaByKind.Remove(Kind);
       FActiveByKind.Remove(Kind);
 
-      // Drain quota queue back to runnable queue
       if FQuotaQueues.TryGetValue(Kind, Q) and FQuotaQueueCS.TryGetValue(Kind, CS) then begin
         TLockDiagnostics.CriticalSectionEnter(CS, 'TCommonThreadPool.QuotaQueue');
         try
           while Q.Count > 0 do begin
             Task := Q.Dequeue;
-            EnqueueRunnableTask(Task); // <-- must wake workers
+            EnqueueRunnableTask(Task);
           end;
         finally
           TLockDiagnostics.CriticalSectionExit(CS, 'TCommonThreadPool.QuotaQueue');
@@ -1749,7 +1836,6 @@ begin
       Exit;
     end;
 
-    // Enable / update quota
     FQuotaByKind.AddOrSetValue(Kind, MaxWorkers);
 
     if not FActiveByKind.ContainsKey(Kind) then
@@ -1772,15 +1858,13 @@ var
 begin
   TLockDiagnostics.CriticalSectionEnter(FRateCS, 'TCommonThreadPool.Rate');
   try
-    // Disable rate limiting
     if (Capacity <= 0) or (RefillPerSec <= 0) then begin
       FRateLimiters.Remove(Kind);
       Exit;
     end;
 
-    // Enable / update rate limiting
     L.Capacity := Capacity;
-    L.Tokens := Capacity; // start full
+    L.Tokens := Capacity;
     L.RefillPerSec := RefillPerSec;
     L.LastTick := TThread.GetTickCount64;
 
@@ -1838,12 +1922,12 @@ begin
       Exit;
 
     Worker := TWorker.Create(Self);
+    Worker.FKind := wkDynamic;
     Inc(FWorkersTotal);
     Inc(FWorkersIdle);
-    Inc(FBaseCount);
+    Inc(FDynamicCount);
 
     Worker.FreeOnTerminate := False;
-
     SetLength(FWorkers, Length(FWorkers) + 1);
     FWorkers[High(FWorkers)] := Worker;
 
@@ -1861,13 +1945,25 @@ begin
 end;
 
 class procedure TCommonThreadPool.StopAccepting;
+var
+  W: TWorker;
 begin
   TInterlocked.Exchange(FGlobalStopping, 1);
   if not Assigned(FInstance) then
     Exit;
 
   FInstance.FAcceptingStopped := True;
-  FInstance.FQueueEvent.SetEvent;
+
+  // 唤醒所有正在休眠的 Worker，使它们处理完残留任务后尽快退出
+  TLockDiagnostics.CriticalSectionEnter(FInstance.FWorkerCS, 'TCommonThreadPool.Worker');
+  try
+    for W in FInstance.FWorkers do
+      W.SignalExit;
+    for W in FInstance.FBurstWorkers do
+      W.SignalExit;
+  finally
+    TLockDiagnostics.CriticalSectionExit(FInstance.FWorkerCS, 'TCommonThreadPool.Worker');
+  end;
 end;
 
 class function TCommonThreadPool.IsStopped: Boolean;
@@ -1971,15 +2067,18 @@ end;
 procedure TCommonThreadPool.UpdateCpuUsage;
 const
   CPU_SAMPLE_INTERVAL = 1000; // ms
+var
+  LNowTick, LLastSampleTick: UInt64;
 begin
   if not FUseCpuUsage then
     Exit;
 
-  if TThread.GetTickCount64 - FLastCpuSampleTick < CPU_SAMPLE_INTERVAL then
+  LNowTick := TThread.GetTickCount64;
+  LLastSampleTick := FLastCpuSampleTick;
+  if (LNowTick >= LLastSampleTick) and (LNowTick - LLastSampleTick < CPU_SAMPLE_INTERVAL) then
     Exit;
 
   FCPU.TrySample(FCachedCpu);
-
   FLastCpuSampleTick := TThread.GetTickCount64;
 end;
 
@@ -2019,10 +2118,7 @@ begin
 end;
 
 function TCommonThreadPool._GetWorkerStats: TThreadPoolWorkerStats;
-var
-  LStartTick: UInt64;
 begin
-  LStartTick := TThread.GetTickCount64;
   TLockDiagnostics.CriticalSectionEnter(FWorkerCS, 'TCommonThreadPool.Worker');
   try
     Result.MinWorkers := FMinWorkers;
@@ -2055,10 +2151,8 @@ begin
   Cfg.RateRefillPerSec := RateRefillPerSec;
   Cfg.DefaultPriority := EnsureRange(DefaultPriority, 0, PRIORITY_MAX);
 
-  // store config
   FTaskKinds.AddOrSetValue(AKind, Cfg);
 
-  // apply runtime controls
   SetKindQuota(AKind, MaxWorkers);
   SetRateLimit(AKind, RateCapacity, RateRefillPerSec);
 end;
@@ -2074,38 +2168,27 @@ begin
   FStopping := True;
   FAcceptingStopped := True;
 
-  // 1. Wake ALL workers
-  FQueueEvent.SetEvent;
-
-  // 2. Ask workers to terminate
   TLockDiagnostics.CriticalSectionEnter(FWorkerCS, 'TCommonThreadPool.Worker');
   try
     for W in FWorkers do
-      W.Terminate;
-    if Length(FBurstWorkers) > 0 then begin
-      for W in FBurstWorkers do
-        W.Terminate;
-    end;
+      W.SignalExit;
+    for W in FBurstWorkers do
+      W.SignalExit;
   finally
     TLockDiagnostics.CriticalSectionExit(FWorkerCS, 'TCommonThreadPool.Worker');
   end;
 
-  // 3. Optionally wait
   if Wait then begin
     for W in FWorkers do
       W.WaitFor;
-    if Length(FBurstWorkers) > 0 then begin
-      for W in FBurstWorkers do
-        W.WaitFor;
-    end;
+    for W in FBurstWorkers do
+      W.WaitFor;
   end;
 
   FStopped := True;
 end;
 
 initialization
-  //  if not Assigned(TCommonThreadPool.FInstance) then
-  //    TCommonThreadPool.FInstance := TCommonThreadPool.Create(4); // default 4 workers
 
 finalization
   if Assigned(TCommonThreadPool.FInstance) then
