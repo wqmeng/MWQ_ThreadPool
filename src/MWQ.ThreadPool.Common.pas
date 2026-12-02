@@ -2160,6 +2160,8 @@ end;
 procedure TCommonThreadPool._Stop(Wait: Boolean);
 var
   W: TWorker;
+  I: Integer;
+  Q: TQueue<IThreadTask>;
 begin
   TInterlocked.Exchange(FGlobalStopping, 1);
   if FStopping or FStopped then
@@ -2183,6 +2185,32 @@ begin
       W.WaitFor;
     for W in FBurstWorkers do
       W.WaitFor;
+
+    // Release any unconsumed queued tasks (and their captured interfaces/leases)
+    // once all workers have exited, before caller teardown frees SymbolSource.
+    for I := 0 to PRIORITY_MAX do begin
+      if FQueueLocks[I] <> nil then begin
+        TLockDiagnostics.CriticalSectionEnter(FQueueLocks[I], 'TCommonThreadPool.Queue');
+        try
+          if FQueues[I] <> nil then
+            FQueues[I].Clear;
+        finally
+          TLockDiagnostics.CriticalSectionExit(FQueueLocks[I], 'TCommonThreadPool.Queue');
+        end;
+      end;
+    end;
+
+    if FQuotaCS <> nil then begin
+      TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
+      try
+        if FQuotaQueues <> nil then
+          for Q in FQuotaQueues.Values do
+            if Q <> nil then
+              Q.Clear;
+      finally
+        TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
+      end;
+    end;
   end;
 
   FStopped := True;
