@@ -20,10 +20,9 @@ type
   end;
 
 implementation
-{$IFDEF MSWINDOWS}
 uses
-  Winapi.Windows;
-{$ENDIF}
+  System.Classes{$IFDEF MSWINDOWS},
+  Winapi.Windows{$ENDIF};
 
 { TCPUUsageMonitor }
 
@@ -116,7 +115,7 @@ begin
   if not FEnabled then
     Exit;
 
-  NowWall := GetTickCount64;
+  NowWall := TThread.GetTickCount64;
 
   if not PlatformSample(NowCpu) then begin
     FEnabled := False; // 🚨 auto-disable

@@ -3,7 +3,9 @@
 interface
 
 uses
+  {$IFDEF MSWINDOWS}
   Winapi.Windows,
+  {$ENDIF}
   System.Classes,
   System.SysUtils,
   System.SyncObjs,
@@ -465,8 +467,14 @@ end;
 
 procedure TCommonThreadPool.TWorker.Execute;
 var
+{$IFDEF MSWINDOWS}
   WaitHandles: array[0..1] of THandle;
   WaitRes: DWORD;
+{$ELSE}
+  LWaitStart: UInt64;
+  LWaitSlice: Cardinal;
+  LWaitResult: TWaitResult;
+{$ENDIF}
   Task: IThreadTask;
   LRetry: Integer;
   StartTick, Latency: UInt64;
@@ -483,8 +491,10 @@ begin
 {$IFDEF DEBUG}
   Tid := TThread.CurrentThread.ThreadID;
 {$ENDIF}
+{$IFDEF MSWINDOWS}
   WaitHandles[0] := FExitEvent.Handle;
   WaitHandles[1] := FOwner.FTaskAvailableEvent.Handle;
+{$ENDIF}
 
   SetState(wsBusy);
 
@@ -566,6 +576,7 @@ begin
       //      // 索引 0 (FExitEvent) 优先级高于 索引 1 (FTaskAvailableEvent)
       //      WaitRes := WaitForMultipleObjects(2, @WaitHandles[0], False, INFINITE);
       // 关键改动：不再无限死等，而是最多等待 FIdleTimeoutMs (例如 1500ms)
+{$IFDEF MSWINDOWS}
       WaitRes := WaitForMultipleObjects(2, @WaitHandles[0], False, FOwner.FIdleTimeoutMs);
 
       case WaitRes of
@@ -596,6 +607,33 @@ begin
         // 遇到句柄失效或其他系统级异常直接跳出
         Break;
       end;
+{$ELSE}
+      LWaitStart := TThread.GetTickCount64;
+      while True do
+      begin
+        if (FExitEvent.WaitFor(0) = wrSignaled) or FOwner.FStopping or Terminated then
+          Break;
+        if TThread.GetTickCount64 - LWaitStart >= FOwner.FIdleTimeoutMs then
+        begin
+          if (FOwner.FWorkersTotal > FOwner.FMinWorkers) and (not FOwner.FStopping) then
+            if FOwner.RetireSelf(Self) then
+              Terminate;
+          Break;
+        end;
+        LWaitSlice := 50;
+        LWaitResult := FOwner.FTaskAvailableEvent.WaitFor(LWaitSlice);
+        if LWaitResult = wrSignaled then
+          Break
+        else if LWaitResult <> wrTimeout then
+        begin
+          Terminate;
+          Break;
+        end;
+      end;
+      if (FExitEvent.WaitFor(0) = wrSignaled) or FOwner.FStopping or Terminated then
+        Break;
+      Continue;
+{$ENDIF}
     end;
 
     // 真正领到活了，标记为 Busy，并更新活跃时间
@@ -614,7 +652,7 @@ begin
     Kind := Task.Kind;
 
     { STEP 5: Deadline }
-    if (Task.DeadlineTick > 0) and (GetTickCount64 > Task.DeadlineTick) then begin
+    if (Task.DeadlineTick > 0) and (TThread.GetTickCount64 > Task.DeadlineTick) then begin
       Task.Cancel;
       if LQuotaEntered then begin
         FOwner.LeaveKind(Kind);
