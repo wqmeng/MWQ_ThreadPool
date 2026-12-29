@@ -936,8 +936,8 @@ begin
   CPU := System.CPUCount;
   if CPU < 1 then
     CPU := 1;
-  FMinWorkers := Max(1, CPU div 2);
-  FMaxWorkers := CPU * 2;
+  FMinWorkers := EnsureRange(CPU div 4, 2, 4);
+  FMaxWorkers := EnsureRange(CPU, 4, 16);
 
   FBurstLimit := Max(2, CPU div 2);
   FIdleTimeoutMs := 60_000;
