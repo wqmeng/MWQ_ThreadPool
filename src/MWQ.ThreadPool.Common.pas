@@ -226,6 +226,7 @@ type
     procedure EnqueueQuotaTask(const Task: IThreadTask);
     procedure OnBurstWorkerExit(Worker: TWorker);
     function HasKindQuota(Kind: Integer): Boolean;
+    function HasEligibleQuotaTask: Boolean;
     procedure SpawnWorker;
     procedure RetireIdleWorker;
     procedure SpawnBurstWorker;
@@ -527,7 +528,7 @@ begin
     if Task = nil then begin
       if Self.FKind = wkQuota then
         Task := FOwner.TryTakeQuotaTaskByKind(FTaskKind, LReservedKind)
-      else if Self.FKind = wkBase then
+      else if (Self.FKind = wkBase) or (Self.FKind = wkDynamic) then
         Task := FOwner.TryTakeQuotaTaskAny(LReservedKind);
       if Task <> nil then begin
         LQuotaEntered := LReservedKind >= 0;
@@ -876,7 +877,8 @@ procedure TCommonThreadPool.CheckScale;
 begin
   UpdateCpuUsage;
   // Scale UP
-  if ((FQueueDepth - FQueueQuota) > (FBaseCount + FDynamicCount) * 2)
+  if (((FQueueDepth - FQueueQuota) > (FBaseCount + FDynamicCount) * 2)
+      or ((FQueueQuota > 0) and (FWorkersIdle = 0) and HasEligibleQuotaTask))
       and (FWorkersTotal < FMaxWorkers)
       and CpuAllowsScaleUp(CPU_BASE_LIMIT) then
     SpawnWorker;
@@ -2029,6 +2031,30 @@ begin
     end;
 
     FActiveByKind[Kind] := Active + 1;
+  finally
+    TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
+  end;
+end;
+
+function TCommonThreadPool.HasEligibleQuotaTask: Boolean;
+var
+  Pair: TPair<Integer, TQueue<IThreadTask>>;
+  Kind, Active, Quota: Integer;
+begin
+  Result := False;
+  TLockDiagnostics.CriticalSectionEnter(FQuotaCS, 'TCommonThreadPool.Quota');
+  try
+    for Pair in FQuotaQueues do begin
+      if Pair.Value.Count = 0 then
+        Continue;
+      Kind := Pair.Key;
+      if not FQuotaByKind.TryGetValue(Kind, Quota) then
+        Continue;
+      if not FActiveByKind.TryGetValue(Kind, Active) then
+        Active := 0;
+      if Active < Quota then
+        Exit(True);
+    end;
   finally
     TLockDiagnostics.CriticalSectionExit(FQuotaCS, 'TCommonThreadPool.Quota');
   end;
