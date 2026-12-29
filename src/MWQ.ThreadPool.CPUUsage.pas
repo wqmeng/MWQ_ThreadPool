@@ -43,10 +43,8 @@ begin
     Exit;
 
   CpuTick :=
-      ((UInt64(Kernel.dwHighDateTime) shl 32)
-              or Kernel.dwLowDateTime
-              + (UInt64(User.dwHighDateTime) shl 32)
-              or User.dwLowDateTime)
+      (((UInt64(Kernel.dwHighDateTime) shl 32) or UInt64(Kernel.dwLowDateTime))
+       + ((UInt64(User.dwHighDateTime) shl 32) or UInt64(User.dwLowDateTime)))
           div 10_000;
 
   Result := True;
